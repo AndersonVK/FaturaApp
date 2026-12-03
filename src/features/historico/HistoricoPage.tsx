@@ -6,6 +6,25 @@ import { Button, Card, EmptyState, Select, TextInput } from '../../components/ui
 import { formatCentavos } from '../../lib/money';
 import { LancamentosDoMes } from './LancamentosDoMes';
 
+/** "Semear" -> "semear", para compor o nome do arquivo sem acento nem espaço. */
+function paraNomeDeArquivo(texto: string): string {
+  return texto
+    .normalize('NFD')
+    .replace(/[̀-ͯ]/g, '')
+    .replace(/[^a-zA-Z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .toLowerCase();
+}
+
+/** "3 de 4" em vez de "3/4": o Excel converte "3/4" para data (3 de abril). */
+function parcelaParaCSV(parcelaAtual?: number, parcelaTotal?: number): string {
+  return parcelaAtual && parcelaTotal ? `${parcelaAtual} de ${parcelaTotal}` : '';
+}
+
+function valorParaCSV(valorCentavos: number): string {
+  return (valorCentavos / 100).toFixed(2).replace('.', ',');
+}
+
 function baixarCSV(nomeArquivo: string, linhas: string[][]) {
   const conteudo = linhas
     .map((linha) => linha.map((campo) => `"${campo.replace(/"/g, '""')}"`).join(';'))
@@ -33,6 +52,7 @@ export function HistoricoPage() {
   const [mesSelecionado, setMesSelecionado] = useState('todos');
   const [editandoId, setEditandoId] = useState<string | null>(null);
   const [mesEditado, setMesEditado] = useState('');
+  const [pessoaExportId, setPessoaExportId] = useState('');
 
   async function salvarMesRef(id: string) {
     if (!/^\d{4}-\d{2}$/.test(mesEditado)) return;
@@ -95,6 +115,23 @@ export function HistoricoPage() {
     return [...mapa.entries()].sort((a, b) => b[1] - a[1]);
   }, [lancamentos]);
 
+  // Só as pessoas que aparecem no período filtrado - evita opção que exportaria
+  // um arquivo vazio.
+  const pessoasComLancamentos = useMemo(
+    () => (pessoas ?? []).filter((p) => totaisPorPessoa.some(([id]) => id === p.id)),
+    [pessoas, totaisPorPessoa],
+  );
+
+  const lancamentosDaPessoa = useMemo(
+    () => (pessoaExportId ? lancamentosOrdenados.filter((l) => l.pessoaId === pessoaExportId) : []),
+    [lancamentosOrdenados, pessoaExportId],
+  );
+
+  const totalDaPessoa = useMemo(
+    () => lancamentosDaPessoa.reduce((soma, l) => soma + l.valorCentavos, 0),
+    [lancamentosDaPessoa],
+  );
+
   function exportarCSV() {
     const linhas: string[][] = [
       [
@@ -119,10 +156,8 @@ export function HistoricoPage() {
         fatura ? nomeConta(fatura.contaId) : '',
         nomeCartao(l.cartaoId),
         l.estabelecimentoOriginal,
-        // "3 de 4" em vez de "3/4": o Excel converte "3/4" para data (3 de
-        // abril), perdendo o total de parcelas.
-        l.parcelaAtual && l.parcelaTotal ? `${l.parcelaAtual} de ${l.parcelaTotal}` : '',
-        (l.valorCentavos / 100).toFixed(2).replace('.', ','),
+        parcelaParaCSV(l.parcelaAtual, l.parcelaTotal),
+        valorParaCSV(l.valorCentavos),
         l.descricao ?? '',
         nomePessoa(l.pessoaId),
         nomeProjeto(l.projetoId),
@@ -132,22 +167,79 @@ export function HistoricoPage() {
     baixarCSV(`fatura-app-${mesSelecionado}.csv`, linhas);
   }
 
+  /**
+   * Exportação de uma pessoa só: como a pessoa é a mesma em todas as linhas,
+   * saem também as colunas que não interessam a quem recebe o arquivo (mês,
+   * conta, cartão e origem da classificação).
+   */
+  function exportarCSVDaPessoa() {
+    if (!pessoaExportId) return;
+    const linhas: string[][] = [['Data', 'Estabelecimento', 'Parcela', 'Valor', 'Descrição', 'Projeto']];
+    for (const l of lancamentosDaPessoa) {
+      linhas.push([
+        l.data,
+        l.estabelecimentoOriginal,
+        parcelaParaCSV(l.parcelaAtual, l.parcelaTotal),
+        valorParaCSV(l.valorCentavos),
+        l.descricao ?? '',
+        nomeProjeto(l.projetoId),
+      ]);
+    }
+    baixarCSV(`fatura-app-${mesSelecionado}-${paraNomeDeArquivo(nomePessoa(pessoaExportId))}.csv`, linhas);
+  }
+
   return (
     <div className="flex flex-col gap-4">
       <h2 className="text-base font-semibold">Histórico de faturas</h2>
 
-      <Card className="flex items-center gap-3">
-        <Select value={mesSelecionado} onChange={(e) => setMesSelecionado(e.target.value)} className="flex-1">
-          <option value="todos">Todos os meses</option>
-          {meses.map((m) => (
-            <option key={m} value={m}>
-              {m}
-            </option>
-          ))}
-        </Select>
-        <Button variant="secondary" onClick={exportarCSV} disabled={(lancamentos?.length ?? 0) === 0}>
-          Exportar CSV
-        </Button>
+      <Card className="flex flex-col gap-3">
+        <div className="flex items-center gap-3">
+          <Select value={mesSelecionado} onChange={(e) => setMesSelecionado(e.target.value)} className="flex-1">
+            <option value="todos">Todos os meses</option>
+            {meses.map((m) => (
+              <option key={m} value={m}>
+                {m}
+              </option>
+            ))}
+          </Select>
+          <Button variant="secondary" onClick={exportarCSV} disabled={(lancamentos?.length ?? 0) === 0}>
+            Exportar CSV
+          </Button>
+        </div>
+
+        {pessoasComLancamentos.length > 0 && (
+          <div className="flex flex-col gap-2 border-t border-slate-200 pt-3 dark:border-slate-800">
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Exportar só uma pessoa, com as colunas Data, Estabelecimento, Parcela, Valor, Descrição e Projeto.
+            </p>
+            <div className="flex items-center gap-3">
+              <Select
+                value={pessoaExportId}
+                onChange={(e) => setPessoaExportId(e.target.value)}
+                className="flex-1"
+              >
+                <option value="">Selecione a pessoa...</option>
+                {pessoasComLancamentos.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.nome}
+                  </option>
+                ))}
+              </Select>
+              <Button
+                variant="secondary"
+                onClick={exportarCSVDaPessoa}
+                disabled={lancamentosDaPessoa.length === 0}
+              >
+                Exportar
+              </Button>
+            </div>
+            {pessoaExportId && (
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                {lancamentosDaPessoa.length} lançamento(s) · {formatCentavos(totalDaPessoa)}
+              </p>
+            )}
+          </div>
+        )}
       </Card>
 
       {faturasFiltradas.length === 0 && <EmptyState>Nenhuma fatura importada ainda.</EmptyState>}
